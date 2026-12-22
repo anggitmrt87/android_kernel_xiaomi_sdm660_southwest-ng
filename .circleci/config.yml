@@ -14,7 +14,7 @@ parameters:
   lto_mode:
     type: enum
     enum: ["thin", "full", "none"]
-    default: "thin"
+    default: "full"
   artifact_scope:
     type: enum
     enum: ["compact", "complete"]
