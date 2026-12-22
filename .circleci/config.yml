@@ -1,0 +1,609 @@
+version: 2.1
+
+parameters:
+  branch:
+    type: string
+    default: ""
+  toolchain:
+    type: enum
+    enum: ["zyc", "neutron", "aosp"]
+    default: "neutron"
+  defconfig:
+    type: string
+    default: "vendor/xiaomi/whyred.config"
+  lto_mode:
+    type: enum
+    enum: ["thin", "full", "none"]
+    default: "thin"
+  artifact_scope:
+    type: enum
+    enum: ["compact", "complete"]
+    default: "compact"
+  enable_ksu_susfs:
+    type: boolean
+    default: true
+  hook_type:
+    type: enum
+    enum: ["inline_susfs", "manual_hook"]
+    default: "inline_susfs"
+  enable_droidspaces:
+    type: boolean
+    default: true
+
+jobs:
+  build:
+    machine:
+      image: ubuntu-2204:current
+    resource_class: large
+    working_directory: /home/circleci/project
+
+    environment:
+      PROJECT_ROOT: /home/circleci/project
+      KERNEL_DIR: /home/circleci/project/kernel
+      TC_AOSP_DIR: /home/circleci/project/toolchain/aosp-clang
+      TC_NEUTRON_DIR: /home/circleci/project/toolchain/neutron-clang
+      TC_ZYC_DIR: /home/circleci/project/toolchain/zyc-clang
+      OUT_DIR: /home/circleci/project/kernel/out
+      PATCH_DIR: /home/circleci/project/patch_repo
+      ANYKERNEL_DIR: /home/circleci/project/AnyKernel3
+
+      AOSP_CLANG_TAG: r547379
+      AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+
+      RUN_KSU_SUSFS: << pipeline.parameters.enable_ksu_susfs >>
+      HOOK_TYPE: << pipeline.parameters.hook_type >>
+      RUN_DROIDSPACES: << pipeline.parameters.enable_droidspaces >>
+      TOOLCHAIN_CHOICE: << pipeline.parameters.toolchain >>
+      DEFCONFIG_CHOICE: << pipeline.parameters.defconfig >>
+      LTO_MODE_CHOICE: << pipeline.parameters.lto_mode >>
+      ARTIFACT_SCOPE: << pipeline.parameters.artifact_scope >>
+      PIPELINE_BRANCH: << pipeline.parameters.branch >>
+
+      DEBIAN_FRONTEND: noninteractive
+      NEEDRESTART_MODE: a
+      NEEDRESTART_SUSPEND: "1"
+
+      # Cegah git diff / log / show memanggil pager (less)
+      GIT_PAGER: cat
+      PAGER: cat
+
+    steps:
+      - run:
+          name: Resolve BUILD_BRANCH
+          command: |
+            git config --global core.pager cat
+            git config --global advice.detachedHead false
+
+            ACTUAL_BRANCH="${PIPELINE_BRANCH}"
+            if [ -z "$ACTUAL_BRANCH" ]; then
+              ACTUAL_BRANCH="${CIRCLE_BRANCH}"
+            fi
+            echo "export BUILD_BRANCH=${ACTUAL_BRANCH}" >> "$BASH_ENV"
+            echo "Building branch: ${ACTUAL_BRANCH}"
+
+      - run:
+          name: Checkout kernel source
+          command: |
+            git clone --branch "${BUILD_BRANCH}" "${CIRCLE_REPOSITORY_URL}" "${KERNEL_DIR}"
+            cd "${KERNEL_DIR}" && git --no-pager log -1 --oneline
+
+      - run:
+          name: Check disk space
+          command: df -h /
+
+      - run:
+          name: Setup swap
+          command: |
+            if [ "${LTO_MODE_CHOICE}" = "full" ]; then
+              SWAP_SIZE="8G"
+            else
+              SWAP_SIZE="4G"
+            fi
+            sudo fallocate -l "${SWAP_SIZE}" /swapfile_ci
+            sudo chmod 600 /swapfile_ci
+            sudo mkswap /swapfile_ci
+            sudo swapon /swapfile_ci
+            free -h
+
+      - run:
+          name: Install dependencies
+          command: |
+            if [ -f /etc/needrestart/needrestart.conf ]; then
+              echo "\$nrconf{restart} = 'a';"      | sudo tee -a /etc/needrestart/needrestart.conf >/dev/null
+              echo "\$nrconf{kernelhints} = -1;"   | sudo tee -a /etc/needrestart/needrestart.conf >/dev/null
+            fi
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=a
+            export NEEDRESTART_SUSPEND=1
+            sudo -E apt-get update
+            sudo -E apt-get install -y --no-install-recommends \
+              -o Dpkg::Options::="--force-confdef" \
+              -o Dpkg::Options::="--force-confold" \
+              bc bison flex libssl-dev libelf-dev \
+              build-essential zip curl git python3 \
+              python-is-python3 ccache llvm lld coccinelle \
+              gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - run:
+          name: Compute week date for cache key
+          command: |
+            echo "export WEEK_DATE=$(date +'%Y-%U')" >> "$BASH_ENV"
+
+      - when:
+          condition:
+            equal: [ aosp, << pipeline.parameters.toolchain >> ]
+          steps:
+            - restore_cache:
+                keys:
+                  - aosp-clang-v1-{{ .Environment.WEEK_DATE }}
+                  - aosp-clang-v1-
+            - run:
+                name: Download AOSP Clang
+                command: |
+                  if [ ! -d "${TC_AOSP_DIR}/bin" ]; then
+                    mkdir -p "${TC_AOSP_DIR}"
+                    curl -L --fail \
+                      "${AOSP_CLANG_URL}/+archive/refs/heads/main/clang-${AOSP_CLANG_TAG}.tar.gz" \
+                      -o /tmp/clang.tar.gz
+                    tar -xzf /tmp/clang.tar.gz -C "${TC_AOSP_DIR}"
+                    rm -f /tmp/clang.tar.gz
+                  fi
+            - save_cache:
+                key: aosp-clang-v1-{{ .Environment.WEEK_DATE }}
+                paths:
+                  - /home/circleci/project/toolchain/aosp-clang
+
+      - when:
+          condition:
+            equal: [ neutron, << pipeline.parameters.toolchain >> ]
+          steps:
+            - restore_cache:
+                keys:
+                  - neutron-clang-v1-{{ .Environment.WEEK_DATE }}
+                  - neutron-clang-v1-
+            - run:
+                name: Download Neutron Clang
+                command: |
+                  if [ ! -d "${TC_NEUTRON_DIR}/bin" ]; then
+                    mkdir -p "${TC_NEUTRON_DIR}"
+                    cd "${TC_NEUTRON_DIR}"
+                    curl -LO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+                    chmod +x antman
+                    ./antman -S
+                  fi
+            - save_cache:
+                key: neutron-clang-v1-{{ .Environment.WEEK_DATE }}
+                paths:
+                  - /home/circleci/project/toolchain/neutron-clang
+
+      - when:
+          condition:
+            equal: [ zyc, << pipeline.parameters.toolchain >> ]
+          steps:
+            - restore_cache:
+                keys:
+                  - zyc-clang-v1-{{ .Environment.WEEK_DATE }}
+                  - zyc-clang-v1-
+            - run:
+                name: Download ZyC Clang
+                command: |
+                  if [ ! -d "${TC_ZYC_DIR}/bin" ]; then
+                    mkdir -p "${TC_ZYC_DIR}"
+                    ZYC_URL=$(curl -sSL "https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt" | head -n 1 | xargs)
+                    if [ -z "$ZYC_URL" ]; then
+                      echo "Error: cannot parse ZyC Clang URL" && exit 1
+                    fi
+                    curl -L --fail "$ZYC_URL" -o /tmp/zyc_clang.tar.gz
+                    tar -xzf /tmp/zyc_clang.tar.gz -C "${TC_ZYC_DIR}"
+                    rm -f /tmp/zyc_clang.tar.gz
+                  fi
+            - save_cache:
+                key: zyc-clang-v1-{{ .Environment.WEEK_DATE }}
+                paths:
+                  - /home/circleci/project/toolchain/zyc-clang
+
+      - run:
+          name: Clone patch repo
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ] || [ "${RUN_DROIDSPACES}" = "true" ]; then
+              git clone --depth=1 https://github.com/xmanweb/NonGKI_Kernel_Build_2nd.git \
+                -b mainline "${PATCH_DIR}"
+            fi
+
+      - restore_cache:
+          keys:
+            - ccache-<< pipeline.parameters.toolchain >>-{{ .Revision }}
+            - ccache-<< pipeline.parameters.toolchain >>-
+
+      - run:
+          name: Init ccache
+          command: |
+            ccache -M 5G
+            ccache -z
+
+      - run:
+          name: "Stage 1: SUSFS baseline patch (inline_susfs only)"
+          no_output_timeout: 30m
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ] && [ "${HOOK_TYPE}" = "inline_susfs" ]; then
+              cd "${KERNEL_DIR}"
+              if [ -f "${PATCH_DIR}/Patches/Patch/susfs_patch_to_4.19.patch" ]; then
+                # --batch: jangan pernah menunggu prompt interaktif
+                # --forward: abaikan patch yang sudah diterapkan / reversed
+                patch -p1 --batch --forward --no-backup-if-mismatch \
+                  < "${PATCH_DIR}/Patches/Patch/susfs_patch_to_4.19.patch" || true
+
+                REJ_FILES=$(find . -name "*.rej")
+                if [ -n "$REJ_FILES" ]; then
+                  echo "=================================================="
+                  echo "Warning: partial conflicts detected"
+                  echo "=================================================="
+                  for rej_file in $REJ_FILES; do
+                    target_file="${rej_file%.rej}"
+                    echo "Target: $target_file"
+                    if git --no-pager status --porcelain "$target_file" | grep -q "M"; then
+                      git --no-pager diff "$target_file"
+                    else
+                      echo "(no changes applied to this file)"
+                    fi
+                    echo "Unresolved hunk (.rej):"
+                    cat "$rej_file"
+                  done
+                else
+                  echo "SUSFS baseline patch applied cleanly"
+                fi
+              else
+                echo "Error: susfs_patch_to_4.19.patch not found at ${PATCH_DIR}" && exit 1
+              fi
+            fi
+
+      - run:
+          name: "Stage 1.5: Rescue hunks (inline_susfs only)"
+          no_output_timeout: 30m
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ] && [ "${HOOK_TYPE}" = "inline_susfs" ]; then
+              cd "${KERNEL_DIR}"
+              if [ -f ".github/workflows/rescue_hunks.sh" ]; then
+                REJ_FILES=$(find . -name "*.rej")
+                chmod +x .github/workflows/rescue_hunks.sh
+                ./.github/workflows/rescue_hunks.sh
+
+                if [ -n "$REJ_FILES" ]; then
+                  for rej_file in $REJ_FILES; do
+                    target_file="${rej_file%.rej}"
+                    echo "Rescued file: $target_file"
+                    if [ -f "$target_file" ]; then
+                      git --no-pager diff "$target_file"
+                    else
+                      echo "Warning: target file missing"
+                    fi
+                  done
+                fi
+                find . -name "*.rej" -delete
+                find . -name "*.orig" -delete
+              else
+                find . -name "*.rej" -delete
+                find . -name "*.orig" -delete
+              fi
+            fi
+
+      - run:
+          name: "Stage 2: BakaSU framework"
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ]; then
+              cd "${KERNEL_DIR}"
+              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+            fi
+
+      - run:
+          name: "Stage 3: JackA1ltman infrastructure (inline_susfs)"
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ] && [ "${HOOK_TYPE}" = "inline_susfs" ]; then
+              cd "${KERNEL_DIR}"
+              if [ -f "${PATCH_DIR}/Patches/susfs_inline_hook_patches.sh" ]; then
+                bash "${PATCH_DIR}/Patches/susfs_inline_hook_patches.sh" || echo "VFS tree adaptation done"
+              fi
+              echo "Fixing static symbol visibility for SELinux Hooks..."
+              if [ -f "security/selinux/selinuxfs.c" ]; then
+                sed -i 's/static const struct file_operations sel_handle_status_ops/const struct file_operations sel_handle_status_ops/g' security/selinux/selinuxfs.c
+                sed -i 's/static ssize_t (\*const write_op\[\])(struct file \*, char \*, size_t)/ssize_t (\*const write_op\[\])(struct file \*, char \*, size_t)/g' security/selinux/selinuxfs.c
+              fi
+              if [ -f "security/selinux/ss/services.c" ]; then
+                sed -i 's/static void security_dump_masked_av/void security_dump_masked_av/g' security/selinux/ss/services.c
+                sed -i 's/static void context_struct_compute_av/void context_struct_compute_av/g' security/selinux/ss/services.c
+              fi
+              if [ -f "security/selinux/hooks.c" ]; then
+                sed -i 's/static int inode_doinit_with_dentry(struct inode \*inode,/int inode_doinit_with_dentry(struct inode *inode,/' security/selinux/hooks.c
+              fi
+              echo "=== inline_susfs final diff ==="
+              git --no-pager diff \
+                fs/exec.c fs/open.c fs/read_write.c fs/stat.c \
+                drivers/input/input.c security/selinux/hooks.c \
+                kernel/reboot.c kernel/sys.c include/linux/seccomp.h \
+                security/selinux/ss/services.c security/selinux/selinuxfs.c 2>/dev/null || true
+            fi
+
+      - run:
+          name: "Stage 3: BakaSU manual hook (manual_hook)"
+          command: |
+            if [ "${RUN_KSU_SUSFS}" = "true" ] && [ "${HOOK_TYPE}" = "manual_hook" ]; then
+              cd "${KERNEL_DIR}"
+              if [ -f "${PATCH_DIR}/Patches/syscall_hook_patches.sh" ]; then
+                chmod +x "${PATCH_DIR}/Patches/syscall_hook_patches.sh"
+                "${PATCH_DIR}/Patches/syscall_hook_patches.sh"
+              else
+                echo "Error: syscall_hook_patches.sh not found at ${PATCH_DIR}" && exit 1
+              fi
+              echo "Fixing static symbol visibility for SELinux Hooks..."
+              if [ -f "security/selinux/selinuxfs.c" ]; then
+                sed -i 's/static const struct file_operations sel_handle_status_ops/const struct file_operations sel_handle_status_ops/g' security/selinux/selinuxfs.c
+                sed -i 's/static ssize_t (\*const write_op\[\])(struct file \*, char \*, size_t)/ssize_t (\*const write_op\[\])(struct file \*, char \*, size_t)/g' security/selinux/selinuxfs.c
+              fi
+              if [ -f "security/selinux/ss/services.c" ]; then
+                sed -i 's/static void security_dump_masked_av/void security_dump_masked_av/g' security/selinux/ss/services.c
+                sed -i 's/static void context_struct_compute_av/void context_struct_compute_av/g' security/selinux/ss/services.c
+              fi
+              if [ -f "security/selinux/hooks.c" ]; then
+                sed -i 's/static int inode_doinit_with_dentry(struct inode \*inode,/int inode_doinit_with_dentry(struct inode *inode,/' security/selinux/hooks.c
+              fi
+              echo "=== manual_hook final diff ==="
+              git --no-pager diff \
+                fs/exec.c fs/open.c fs/read_write.c fs/stat.c \
+                drivers/input/input.c kernel/reboot.c \
+                kernel/sys.c include/linux/seccomp.h \
+                security/selinux/ss/services.c security/selinux/selinuxfs.c 2>/dev/null || true
+            fi
+
+      - run:
+          name: "Stage 4: Droidspaces"
+          command: |
+            if [ "${RUN_DROIDSPACES}" = "true" ]; then
+              cd "${KERNEL_DIR}"
+              DROID_PATCH_DIR="${PATCH_DIR}/Patches/Droidspaces"
+              if [ -f "net/netfilter/xt_qtaguid.c" ] && [ -f "${DROID_PATCH_DIR}/fix_kernel_panic_in_xt_qtaguid.cocci" ]; then
+                spatch --sp-file "${DROID_PATCH_DIR}/fix_kernel_panic_in_xt_qtaguid.cocci" --in-place net/netfilter/xt_qtaguid.c
+              fi
+              if [ -f "kernel/cgroup/cgroup.c" ] && [ -f "${DROID_PATCH_DIR}/fix_restore_cgroup_file_prefix_handling.cocci" ]; then
+                spatch --sp-file "${DROID_PATCH_DIR}/fix_restore_cgroup_file_prefix_handling.cocci" --in-place kernel/cgroup/cgroup.c
+              fi
+            fi
+
+      - run:
+          name: Configure toolchain PATH
+          command: |
+            if [ "${TOOLCHAIN_CHOICE}" = "neutron" ]; then
+              echo "export PATH=${TC_NEUTRON_DIR}/bin:\$PATH" >> "$BASH_ENV"
+            elif [ "${TOOLCHAIN_CHOICE}" = "zyc" ]; then
+              echo "export PATH=${TC_ZYC_DIR}/bin:\$PATH" >> "$BASH_ENV"
+            else
+              echo "export PATH=${TC_AOSP_DIR}/bin:\$PATH" >> "$BASH_ENV"
+            fi
+
+      - run:
+          name: Show toolchain info
+          command: |
+            which clang
+            clang --version
+
+      - run:
+          name: Prepare artifact base name
+          command: |
+            BRANCH_SAFE="${BUILD_BRANCH//\//-}"
+            DATE_STR=$(TZ='Asia/Shanghai' date +'%Y%m%d_%H%M')
+
+            TRACK=""
+            if [ "${RUN_KSU_SUSFS}" = "true" ]; then
+              if [ "${HOOK_TYPE}" = "inline_susfs" ]; then
+                TRACK="${TRACK}-baka-susfs"
+              else
+                TRACK="${TRACK}-baka-manual"
+              fi
+            fi
+            [ "${RUN_DROIDSPACES}" = "true" ] && TRACK="${TRACK}-droid"
+            [ -z "$TRACK" ] && TRACK="-PURE"
+
+            BASE_NAME="kernel-4.19-${TOOLCHAIN_CHOICE}-${BRANCH_SAFE}${TRACK}-${CIRCLE_BUILD_NUM}-${DATE_STR}"
+            echo "export BASE_NAME=${BASE_NAME}" >> "$BASH_ENV"
+            echo "BASE_NAME=${BASE_NAME}"
+
+      - run:
+          name: Build kernel
+          no_output_timeout: 90m
+          command: |
+            START_TIME=$(date +%s)
+            cd "${KERNEL_DIR}"
+            mkdir -p "${OUT_DIR}"
+
+            CUSTOM_CFLAGS="-march=armv8-a -mno-outline"
+            TOOLCHAIN_ARGS=(
+              ARCH=arm64
+              CC="ccache clang"
+              HOSTCC="ccache clang"
+              HOSTCXX="ccache clang++"
+              LD=ld.lld
+              AR=llvm-ar
+              NM=llvm-nm
+              OBJCOPY=llvm-objcopy
+              OBJDUMP=llvm-objdump
+              STRIP=llvm-strip
+              READELF=llvm-readelf
+              OBJSIZE=llvm-size
+              LLVM=1
+              LLVM_IAS=1
+              KBUILD_BUILD_USER=xmanweb
+              KBUILD_BUILD_HOST=GithubActions
+              CLANG_TRIPLE=aarch64-linux-gnu-
+              CROSS_COMPILE=aarch64-linux-gnu-
+              CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+              CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+              KCFLAGS="${CUSTOM_CFLAGS}"
+            )
+
+            if [ "${LTO_MODE_CHOICE}" != "none" ]; then
+              TOOLCHAIN_ARGS+=(LTO="${LTO_MODE_CHOICE}")
+            fi
+
+            echo "=== Generating config: ${DEFCONFIG_CHOICE} | LTO: ${LTO_MODE_CHOICE} ==="
+            make O="${OUT_DIR}" "${TOOLCHAIN_ARGS[@]}" vendor/xiaomi/sdm660_defconfig "${DEFCONFIG_CHOICE}"
+
+            CONFIG_ARGS=(-e SERIAL_MSM -e SERIAL_MSM_CONSOLE)
+
+            if [ "${RUN_KSU_SUSFS}" = "true" ]; then
+              CONFIG_ARGS+=(-e KSU -e KSU_MULTI_MANAGER_SUPPORT)
+              if [ "${HOOK_TYPE}" = "inline_susfs" ]; then
+                CONFIG_ARGS+=(
+                  -e KSU_SUSFS -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT
+                  -e KSU_SUSFS_SUS_KSTAT -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG
+                  -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+                  -e KSU_SUSFS_OPEN_REDIRECT -e KSU_SUSFS_SUS_MAP -d KSU_TRACEPOINT_HOOK
+                )
+              else
+                CONFIG_ARGS+=(
+                  -e KSU_MANUAL_HOOK
+                  -d KSU_MANUAL_HOOK_AUTO_INPUT_HOOK
+                  -d KSU_MANUAL_HOOK_AUTO_SETUID_HOOK
+                  -d KSU_MANUAL_HOOK_AUTO_INITRC_HOOK
+                  -d KSU_TRACEPOINT_HOOK
+                  -d KSU_SUSFS
+                )
+              fi
+            fi
+
+            if [ "${RUN_DROIDSPACES}" = "true" ]; then
+              CONFIG_ARGS+=(-e PSI -d SECURITYFS)
+            fi
+
+            if [ ${#CONFIG_ARGS[@]} -gt 0 ]; then
+              ./scripts/config --file "${OUT_DIR}/.config" "${CONFIG_ARGS[@]}"
+              make O="${OUT_DIR}" "${TOOLCHAIN_ARGS[@]}" olddefconfig
+            fi
+
+            if [ "${RUN_DROIDSPACES}" = "true" ]; then
+              ./scripts/kconfig/merge_config.sh -O "${OUT_DIR}" -m \
+                "${OUT_DIR}/.config" \
+                "${PATCH_DIR}/Patches/Droidspaces/droidspaces.config"
+              make O="${OUT_DIR}" "${TOOLCHAIN_ARGS[@]}" olddefconfig
+            fi
+
+            grep -E "KSU|SUSFS|SERIAL|NF_|NETFILTER|BRIDGE_NETFILTER|_NS|CGROUP|PSI|MEMCG|DEVTMPFS|FW_LOADER|ANDROID_PARANOID_NETWORK" \
+              "${OUT_DIR}/.config" || true
+            cp "${OUT_DIR}/.config" "${OUT_DIR}/${BASE_NAME}.config"
+
+            LOG_FILE="${PROJECT_ROOT}/build.log"
+            set +e +o pipefail
+            make -j"$(nproc --all)" O="${OUT_DIR}" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee "$LOG_FILE"
+            BUILD_EXIT=${PIPESTATUS[0]}
+            set -e -o pipefail
+
+            ccache -s | tee -a "$LOG_FILE" || true
+
+            END_TIME=$(date +%s)
+            DURATION=$((END_TIME - START_TIME))
+            echo "export BUILD_MIN=$((DURATION / 60))" >> "$BASH_ENV"
+            echo "export BUILD_SEC=$((DURATION % 60))" >> "$BASH_ENV"
+
+            exit "$BUILD_EXIT"
+
+      - run:
+          name: Verify build output
+          command: |
+            if [ -f "${OUT_DIR}/arch/arm64/boot/Image.gz-dtb" ] || [ -f "${OUT_DIR}/arch/arm64/boot/Image.gz" ]; then
+              echo "=== Build successful ==="
+            else
+              echo "=== Build failed ===" && exit 1
+            fi
+
+      - run:
+          name: Package with AnyKernel3 (dual versions)
+          command: |
+            git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "${ANYKERNEL_DIR}"
+
+            rm -rf /tmp/ak3-with-dtb /tmp/ak3-no-dtb
+            mkdir -p /tmp/ak3-with-dtb /tmp/ak3-no-dtb
+            cp -r "${ANYKERNEL_DIR}"/* /tmp/ak3-with-dtb/
+            cp -r "${ANYKERNEL_DIR}"/* /tmp/ak3-no-dtb/
+
+            BOOT_ABS="${OUT_DIR}/arch/arm64/boot"
+
+            cd /tmp/ak3-with-dtb
+            sed -i 's/kernel.string=.*/kernel.string=Custom Kernel 4.19 for whyred With-DTB/g' anykernel.sh
+            sed -i 's/do.devicecheck=1/do.devicecheck=0/g' anykernel.sh
+            sed -i 's|^BLOCK=.*|BLOCK=auto;|g' anykernel.sh
+            sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' anykernel.sh
+            if [ -f "${BOOT_ABS}/Image.gz-dtb" ]; then
+              cp "${BOOT_ABS}/Image.gz-dtb" ./Image.gz-dtb
+            elif [ -f "${BOOT_ABS}/Image.gz" ] && [ -f "${BOOT_ABS}/dtb" ]; then
+              cat "${BOOT_ABS}/Image.gz" "${BOOT_ABS}/dtb" > ./Image.gz-dtb
+            else
+              [ -f "${BOOT_ABS}/Image.gz" ] && cp "${BOOT_ABS}/Image.gz" ./Image.gz
+            fi
+            zip -r9 "${PROJECT_ROOT}/${BASE_NAME}-With-DTB.zip" * -x .git* README.md *placeholder
+
+            cd /tmp/ak3-no-dtb
+            sed -i 's/kernel.string=.*/kernel.string=Custom Kernel 4.19 for whyred No-DTB/g' anykernel.sh
+            sed -i 's/do.devicecheck=1/do.devicecheck=0/g' anykernel.sh
+            sed -i 's|^BLOCK=.*|BLOCK=auto;|g' anykernel.sh
+            sed -i 's|^IS_SLOT_DEVICE=.*|IS_SLOT_DEVICE=0;|g' anykernel.sh
+            if [ -f "${BOOT_ABS}/Image.gz" ]; then
+              cp "${BOOT_ABS}/Image.gz" ./Image.gz
+            elif [ -f "${BOOT_ABS}/Image.gz-dtb" ]; then
+              cp "${BOOT_ABS}/Image.gz-dtb" ./Image.gz
+            fi
+            rm -f ./dtb ./Image.gz-dtb
+            zip -r9 "${PROJECT_ROOT}/${BASE_NAME}-No-DTB.zip" * -x .git* README.md *placeholder
+
+            mkdir -p "${PROJECT_ROOT}/zip_artifacts"
+            mv "${PROJECT_ROOT}/${BASE_NAME}-With-DTB.zip" "${PROJECT_ROOT}/zip_artifacts/"
+            mv "${PROJECT_ROOT}/${BASE_NAME}-No-DTB.zip" "${PROJECT_ROOT}/zip_artifacts/"
+
+      - store_artifacts:
+          path: zip_artifacts
+          destination: flashable-packages
+
+      - when:
+          condition:
+            equal: [ compact, << pipeline.parameters.artifact_scope >> ]
+          steps:
+            - store_artifacts:
+                path: kernel/out/arch/arm64/boot
+                destination: kernel-boot
+
+      - when:
+          condition:
+            equal: [ complete, << pipeline.parameters.artifact_scope >> ]
+          steps:
+            - store_artifacts:
+                path: kernel/out
+                destination: kernel-out
+
+      - store_artifacts:
+          path: build.log
+          destination: build-log
+          when: always
+
+      - run:
+          name: Stage final config
+          when: always
+          command: |
+            mkdir -p config_artifacts
+            cp "${OUT_DIR}/${BASE_NAME}.config" config_artifacts/final.config 2>/dev/null || true
+
+      - store_artifacts:
+          path: config_artifacts
+          destination: kernel-config
+          when: always
+
+      - save_cache:
+          key: ccache-<< pipeline.parameters.toolchain >>-{{ .Revision }}
+          paths:
+            - /home/circleci/.ccache
+          when: always
+
+workflows:
+  build-kernel:
+    jobs:
+      - build:
+          filters:
+            branches:
+              only:
+                - main
