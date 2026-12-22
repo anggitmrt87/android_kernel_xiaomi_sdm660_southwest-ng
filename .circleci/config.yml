@@ -429,8 +429,8 @@ jobs:
               OBJSIZE=llvm-size
               LLVM=1
               LLVM_IAS=1
-              KBUILD_BUILD_USER=xmanweb
-              KBUILD_BUILD_HOST=GithubActions
+              KBUILD_BUILD_USER=AnGgIt86
+              KBUILD_BUILD_HOST=CircleCI
               CLANG_TRIPLE=aarch64-linux-gnu-
               CROSS_COMPILE=aarch64-linux-gnu-
               CROSS_COMPILE_ARM32=arm-linux-gnueabi-
