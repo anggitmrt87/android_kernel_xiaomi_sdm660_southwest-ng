@@ -33,7 +33,7 @@ parameters:
 jobs:
   build:
     machine:
-      image: ubuntu-2204:current
+      image: ubuntu-2404:current
     resource_class: large
     working_directory: /home/circleci/project
 
@@ -63,7 +63,6 @@ jobs:
       NEEDRESTART_MODE: a
       NEEDRESTART_SUSPEND: "1"
 
-      # Cegah git diff / log / show memanggil pager (less)
       GIT_PAGER: cat
       PAGER: cat
 
@@ -80,6 +79,7 @@ jobs:
             fi
             echo "export BUILD_BRANCH=${ACTUAL_BRANCH}" >> "$BASH_ENV"
             echo "Building branch: ${ACTUAL_BRANCH}"
+            echo "Host glibc: $(ldd --version | head -n1)"
 
       - run:
           name: Checkout kernel source
@@ -135,8 +135,8 @@ jobs:
           steps:
             - restore_cache:
                 keys:
-                  - aosp-clang-v1-{{ .Environment.WEEK_DATE }}
-                  - aosp-clang-v1-
+                  - aosp-clang-v2-{{ .Environment.WEEK_DATE }}
+                  - aosp-clang-v2-
             - run:
                 name: Download AOSP Clang
                 command: |
@@ -149,7 +149,7 @@ jobs:
                     rm -f /tmp/clang.tar.gz
                   fi
             - save_cache:
-                key: aosp-clang-v1-{{ .Environment.WEEK_DATE }}
+                key: aosp-clang-v2-{{ .Environment.WEEK_DATE }}
                 paths:
                   - /home/circleci/project/toolchain/aosp-clang
 
@@ -159,8 +159,8 @@ jobs:
           steps:
             - restore_cache:
                 keys:
-                  - neutron-clang-v1-{{ .Environment.WEEK_DATE }}
-                  - neutron-clang-v1-
+                  - neutron-clang-v2-{{ .Environment.WEEK_DATE }}
+                  - neutron-clang-v2-
             - run:
                 name: Download Neutron Clang
                 command: |
@@ -172,7 +172,7 @@ jobs:
                     ./antman -S
                   fi
             - save_cache:
-                key: neutron-clang-v1-{{ .Environment.WEEK_DATE }}
+                key: neutron-clang-v2-{{ .Environment.WEEK_DATE }}
                 paths:
                   - /home/circleci/project/toolchain/neutron-clang
 
@@ -182,8 +182,8 @@ jobs:
           steps:
             - restore_cache:
                 keys:
-                  - zyc-clang-v1-{{ .Environment.WEEK_DATE }}
-                  - zyc-clang-v1-
+                  - zyc-clang-v2-{{ .Environment.WEEK_DATE }}
+                  - zyc-clang-v2-
             - run:
                 name: Download ZyC Clang
                 command: |
@@ -198,7 +198,7 @@ jobs:
                     rm -f /tmp/zyc_clang.tar.gz
                   fi
             - save_cache:
-                key: zyc-clang-v1-{{ .Environment.WEEK_DATE }}
+                key: zyc-clang-v2-{{ .Environment.WEEK_DATE }}
                 paths:
                   - /home/circleci/project/toolchain/zyc-clang
 
@@ -228,8 +228,6 @@ jobs:
             if [ "${RUN_KSU_SUSFS}" = "true" ] && [ "${HOOK_TYPE}" = "inline_susfs" ]; then
               cd "${KERNEL_DIR}"
               if [ -f "${PATCH_DIR}/Patches/Patch/susfs_patch_to_4.19.patch" ]; then
-                # --batch: jangan pernah menunggu prompt interaktif
-                # --forward: abaikan patch yang sudah diterapkan / reversed
                 patch -p1 --batch --forward --no-backup-if-mismatch \
                   < "${PATCH_DIR}/Patches/Patch/susfs_patch_to_4.19.patch" || true
 
@@ -382,6 +380,7 @@ jobs:
       - run:
           name: Show toolchain info
           command: |
+            echo "Host glibc: $(ldd --version | head -n1)"
             which clang
             clang --version
 
